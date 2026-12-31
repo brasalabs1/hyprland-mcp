@@ -40,6 +40,10 @@ def activate(app):
     drag_area.set_content_width(120)
     drag_area.set_content_height(64)
     box.append(drag_area)
+    scroll_area=Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+    scroll_area.set_size_request(-1,42)
+    scroll_area.append(Gtk.Label(label='Synthetic wheel target'))
+    box.append(scroll_area)
     right=Gtk.GestureClick.new()
     right.set_button(3)
     right.connect('released',lambda *_:event('right'))
@@ -54,22 +58,38 @@ def activate(app):
     tabs.append_page(Gtk.Label(label='Synthetic second'), Gtk.Label(label='Second'))
     tabs.connect('switch-page', lambda _, _page, idx: event('tab', index=idx))
     box.append(tabs)
+    # Use the proven GTK box bubble-phase path; target a dedicated harmless
+    # noninteractive child rather than an actionable button.
     scroll = Gtk.EventControllerScroll.new(Gtk.EventControllerScrollFlags.BOTH_AXES)
-    def on_scroll(_, dx, dy):
-        event('scroll', dx=dx, dy=dy)
+    def on_scroll(controller, dx, dy):
+        position=None
+        try:
+            current=controller.get_current_event()
+            raw=current.get_position()
+            if len(raw)==3 and raw[0]:
+                position=list(raw[1:])
+            elif len(raw)==2:
+                position=list(raw)
+        except Exception:
+            # Some GDK versions don't expose scroll coordinates. dx/dy
+            # and receipt still prove actual wheel delivery to this window.
+            pass
+        event('scroll', dx=dx, dy=dy, position=position)
         return False
-    button.add_controller(scroll)
+    box.add_controller(scroll)
     win.present()
     entry.grab_focus()
     def geometry():
         good, rect = button.compute_bounds(win)
         entry_good, entry_rect = entry.compute_bounds(win)
         drag_good, drag_rect = drag_area.compute_bounds(win)
-        if good and entry_good and drag_good:
+        wheel_good, wheel_rect = scroll_area.compute_bounds(win)
+        if good and entry_good and drag_good and wheel_good:
             event('geometry', width=win.get_width(), height=win.get_height(),
                   button=[rect.get_x(), rect.get_y(), rect.get_width(), rect.get_height()],
                   entry=[entry_rect.get_x(), entry_rect.get_y(), entry_rect.get_width(), entry_rect.get_height()],
-                  drag_area=[drag_rect.get_x(),drag_rect.get_y(),drag_rect.get_width(),drag_rect.get_height()])
+                  drag_area=[drag_rect.get_x(),drag_rect.get_y(),drag_rect.get_width(),drag_rect.get_height()],
+                  scroll_area=[wheel_rect.get_x(),wheel_rect.get_y(),wheel_rect.get_width(),wheel_rect.get_height()])
         return True
     GLib.timeout_add(250, geometry)
     event('ready', pid=os.getpid(), title=win.get_title())

@@ -23,6 +23,16 @@ def require_unique_index(fingerprints, index, message):
     if fingerprints.count(fingerprints[index]) != 1:
         fail("ambiguous", message)
 
+def require_exact_window(app_count, window_count):
+    # Distinguish missing accessibility export from title/PID mismatch and
+    # ambiguity. None establishes safe focus; every case fails closed.
+    if app_count == 0:
+        fail("unsupported", "Target application is not exported on the AT-SPI accessibility bus; input requires verified accessible focus")
+    if app_count != 1 or window_count > 1:
+        fail("ambiguous", "Exact AT-SPI window identity is ambiguous")
+    if window_count == 0:
+        fail("not_found", "Exact accessible window does not match compositor PID and title")
+
 def interaction_allowed(secret, sensitive_state, visible_state):
     # AT-SPI SENSITIVE denotes user interaction; ENABLED denotes reflection of
     # application state. GTK4 4.22.4 emits SENSITIVE rather than ENABLED:
@@ -53,12 +63,14 @@ def run(req):
     # Do not inspect names or descendants of unrelated processes.
     desktop = Atspi.get_desktop(0)
     windows = []
+    app_count = 0
     if desktop is None:
         fail("unsupported", "AT-SPI desktop is unavailable")
     for app in children(desktop):
         try:
             if app.get_process_id() != req["pid"]:
                 continue
+            app_count += 1
             for w in children(app):
                 if w.get_name() == req["title"] and w.get_process_id() == req["pid"]:
                     if w.get_role_name() in ("frame", "window", "dialog"):
@@ -67,9 +79,7 @@ def run(req):
             raise
         except Exception:
             fail("unsupported", "Accessible target enumeration incomplete")
-    if len(windows) != 1:
-        fail("ambiguous" if len(windows) > 1 else "not_found",
-             "Exact AT-SPI window identity not unique")
+    require_exact_window(app_count, len(windows))
 
     def state(o, name):
         return o.get_state_set().contains(getattr(Atspi.StateType, name))

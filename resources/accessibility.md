@@ -1,6 +1,6 @@
 # Semantic interaction without pixel guessing
-- accessibility_tree with exact window_id, bounded depth/node limit -> select a unique element from roles, labels, and supported actions. Values from sensitive fields are not exposed.
-- To activate a button, use activate_element with window_id, observation_id, node_id and action index explicitly returned by the latest tree. 
-- To fill non-secret editable field, set_element_text with exact observed node and authorized value. Verify by observing the target or a safe result. Do not pull unrelated field details.
-- For a tab-list node that exposes Selection, select the intended child index from that exact observation only. Verify selected node with a fresh tree. If action or child list reordered, stop and reobserve; do not reuse stale indices.
-- When app accessibility is unavailable, use a fresh visual observation in the correct scope; never automatically enable system settings.
+- accessibility_tree {window_id,max_depth?:1..16,max_nodes?:1..256}; start small (defaults 8/128). Tree is bounded and may be truncated. Editable/sensitive values are withheld, and array is traversal order, not child-index authority.
+- Choose a unique enabled, visible, non-sensitive node. activate_element {window_id,observation_id,node_id,action_index} uses zero-based index of that node's actions array. Prefer an explicit unique semantic action.
+- set_element_text {window_id,observation_id,node_id,value} requires editable non-sensitive node; value printable ≤4096 bytes. Verify result without exposing unrelated fields.
+- Selection uses selection_index on a selectable parent only when exact original direct-child index is independently known; do not infer it from flattened/omitted/truncated nodes. Otherwise use a unique semantic action or authorized visual fallback.
+- Observations expire in 30s and are consumed by mutation; get a fresh tree after every action. Do not reuse stale node/index. If unsupported, do not enable system settings implicitly.

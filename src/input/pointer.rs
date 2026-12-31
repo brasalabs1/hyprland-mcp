@@ -177,15 +177,15 @@ impl Pointer {
         Ok(())
     }
 
-    pub fn scroll(&self, horizontal: bool, amount: i32) -> Result<(), ToolError> {
-        let axis = if horizontal {
-            wl_pointer::Axis::HorizontalScroll
-        } else {
-            wl_pointer::Axis::VerticalScroll
-        };
+    pub fn scroll_vertical(&self, amount: i32) -> Result<(), ToolError> {
+        let now = stamp()?;
         self.pointer.axis_source(wl_pointer::AxisSource::Wheel);
-        self.pointer
-            .axis_discrete(stamp()?, axis, f64::from(amount) * 15.0, amount);
+        self.pointer.axis_discrete(
+            now,
+            wl_pointer::Axis::VerticalScroll,
+            f64::from(amount) * 15.0,
+            amount,
+        );
         self.pointer.frame();
         self.sync()
     }

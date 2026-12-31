@@ -129,6 +129,15 @@ struct Snapshot {
     target: Option<String>,
     pointer_eligible: bool,
 }
+fn push_snapshot(q: &mut VecDeque<Snapshot>, frame: Option<Snapshot>) {
+    if let Some(frame) = frame {
+        q.retain(|s| s.created.elapsed() < Duration::from_secs(30));
+        while q.len() >= 32 {
+            q.pop_front();
+        }
+        q.push_back(frame);
+    }
+}
 static SNAPSHOTS: LazyLock<Mutex<VecDeque<Snapshot>>> =
     LazyLock::new(|| Mutex::new(VecDeque::new()));
 fn snapshot(id: &str) -> Result<Snapshot, ToolError> {
@@ -248,7 +257,17 @@ fn dims(bytes: &[u8], fmt: &str) -> Option<(u32, u32)> {
         ))
     }
 }
-pub(super) async fn capture(name: &str, args: &Value) -> Result<ToolOutput, ToolError> {
+pub(super) async fn capture(
+    name: &str,
+    args: &Value,
+    register_snapshot: bool,
+) -> Result<ToolOutput, ToolError> {
+    if !register_snapshot && name != "capture_window" {
+        return Err(err(
+            "invalid_argument",
+            "Recording path only accepts exact window capture",
+        ));
+    }
     require_unlocked().await?;
     let format = args["format"].as_str().unwrap_or("jpeg");
     if !["jpeg", "png"].contains(&format) {
@@ -400,30 +419,31 @@ pub(super) async fn capture(name: &str, args: &Value) -> Result<ToolOutput, Tool
         return Err(err("stale", "Target disappeared during capture"));
     }
     require_unlocked().await?;
-    let now = Instant::now();
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos()
-        .to_string();
-    let sid = opaque_id("frame", &json!([source, rect.json(), target, nonce]));
-    let s = Snapshot {
-        id: sid.clone(),
-        created: now,
-        rect,
-        monitors: monitor_key(&monitors),
-        windows: post,
-        target: target.clone(),
-        pointer_eligible,
+    let sid = if register_snapshot {
+        let now = Instant::now();
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+            .to_string();
+        let sid = opaque_id("frame", &json!([source, rect.json(), target, nonce]));
+        let s = Snapshot {
+            id: sid.clone(),
+            created: now,
+            rect,
+            monitors: monitor_key(&monitors),
+            windows: post,
+            target: target.clone(),
+            pointer_eligible,
+        };
+        let mut q = SNAPSHOTS
+            .lock()
+            .map_err(|_| err("backend_failed", "Snapshot registry unavailable"))?;
+        push_snapshot(&mut q, Some(s));
+        Some(sid)
+    } else {
+        None
     };
-    let mut q = SNAPSHOTS
-        .lock()
-        .map_err(|_| err("backend_failed", "Snapshot registry unavailable"))?;
-    q.retain(|s| s.created.elapsed() < Duration::from_secs(30));
-    while q.len() >= 32 {
-        q.pop_front();
-    }
-    q.push_back(s);
     let mime = if format == "jpeg" {
         "image/jpeg"
     } else {
@@ -432,7 +452,7 @@ pub(super) async fn capture(name: &str, args: &Value) -> Result<ToolOutput, Tool
     Ok(ToolOutput::image(
         json!({"state":"NO_EFFECT","backend":"grim","source":source,"window_id":target,"snapshot_id":sid,"width":width,"height":height,
         "logical_rect":rect.json(),"pixel_to_logical":{"sx":rect.w as f64/width as f64,"sy":rect.h as f64/height as f64},
-        "freshness":if source=="toplevel"{if pointer_eligible{"foreground identity observed before/after; buffer freshness not guaranteed"}else{"unverified; hidden surfaces may be stale"}}else{"captured current output"},"pointer_eligible":pointer_eligible,"snapshot_ttl_ms":30000}),
+        "freshness":if source=="toplevel"{if pointer_eligible{"foreground identity observed before/after; buffer freshness not guaranteed"}else{"unverified; hidden surfaces may be stale"}}else{"captured current output"},"pointer_eligible":register_snapshot && pointer_eligible,"snapshot_ttl_ms":if register_snapshot{Some(30000)}else{None}}),
         bytes,
         mime.to_owned(),
     ))
@@ -440,6 +460,34 @@ pub(super) async fn capture(name: &str, args: &Value) -> Result<ToolOutput, Tool
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn recording_frames_do_not_evict_pointer_snapshots() {
+        let mut q = VecDeque::new();
+        for i in 0..32 {
+            push_snapshot(
+                &mut q,
+                Some(Snapshot {
+                    id: i.to_string(),
+                    created: Instant::now(),
+                    rect: Rect {
+                        x: 0,
+                        y: 0,
+                        w: 64,
+                        h: 64,
+                    },
+                    monitors: json!([]),
+                    windows: HashMap::new(),
+                    target: Some("fixture".into()),
+                    pointer_eligible: true,
+                }),
+            );
+        }
+        for _ in 0..100 {
+            push_snapshot(&mut q, None);
+        }
+        assert_eq!(q.len(), 32);
+        assert_eq!(q.front().unwrap().id, "0");
+    }
     #[test]
     fn geometry() {
         let r = Rect {

@@ -1,6 +1,6 @@
 # Navigate tabs in a browser or tabbed app
-A browser is an ordinary app; no DevTools setup or remote debugging required.
-1. Resolve its exact window_id. Query accessibility_tree for page-tab-list and page-tab roles. Choose a unique label/state from the current actual tree.
-2. If Selection is supported, call activate_element on the tab-list node using the observed selection index; verify selected child in a fresh tree. Background eligibility is explicit, not assumed.
-3. If semantic selection fails or is unsupported, and the user authorizes foreground control, focus_window and capture_window; verify pointer eligibility and click the tab header using snapshot metadata. Check the title/tab selection visually.
-4. New or close tab: use semantic buttons or verified visible control when possible; a keyboard shortcut is fallback only when exact authorized target remains valid. Preserve other tabs, no hidden opening or mass close. Verify result and stop if unexpected dialog.
+A browser is an ordinary app; no DevTools setup.
+1. Resolve exact window_id. accessibility_tree: look for actual roles "page tab list" / "page tab", names and selected state. Distinguish the uniquely authorized tab.
+2. Prefer a unique action on that tab node. On a selectable tab-list parent, activate_element with selection_index only when its original zero-based direct-child index is independently known. The flattened tree can omit nodes and does not guarantee child-index mapping; do not guess from order/depth. Verify selected state in a fresh tree.
+3. If unsupported and foreground control is authorized, focus_window, capture_window; verify pointer_eligible and click the exact header. Inspect selected tab/title (list_windows include_title:true if needed).
+4. New/close tab: semantic or verified visible control first; keyboard shortcut only for authorized exact target, allow_submit:true when required. Preserve other tabs. Stop if an unexpected dialog appears.

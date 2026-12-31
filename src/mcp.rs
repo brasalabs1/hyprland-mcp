@@ -26,6 +26,23 @@ macro_rules! args {
     };
 }
 args!(Empty {});
+#[allow(dead_code)]
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum GuideName {
+    Overview,
+    Apps,
+    Windows,
+    Vision,
+    Input,
+    Accessibility,
+    Tabs,
+    Background,
+    Recovery,
+    Packages,
+    Recording,
+}
+args!(DesktopStatus { guide: Option<GuideName> });
 args!(Window { window_id: String });
 args!(WindowList { workspace_id: Option<i64>, app: Option<String>, include_title: Option<bool> });
 args!(Workspace { workspace_id: i64 });
@@ -59,6 +76,35 @@ args!(Rect {
 });
 args!(CaptureRegion { snapshot_id: String, rect: Rect, format: Option<String>, quality: Option<u8> });
 args!(CaptureWindow { window_id: String, format: Option<String>, quality: Option<u8> });
+#[allow(dead_code)]
+#[derive(Deserialize, JsonSchema)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+enum RecordingArgs {
+    Start {
+        window_id: String,
+        #[schemars(range(min = 1, max = 150))]
+        duration_seconds: u32,
+        #[schemars(range(min = 1, max = 5))]
+        fps: Option<u32>,
+        /// Explicit recording authorization; must be true.
+        confirm: bool,
+        /// Reserved for future region support; current backend rejects it.
+        region: Option<Rect>,
+    },
+    Status {
+        recording_id: String,
+    },
+    Stop {
+        recording_id: String,
+    },
+    Frame {
+        recording_id: String,
+        timestamp_seconds: f64,
+    },
+    Delete {
+        recording_id: String,
+    },
+}
 args!(Point { x: i32, y: i32 });
 args!(Pointer {
     window_id: String,
@@ -143,6 +189,7 @@ const GUIDES: &[Guide] = &[
         "Recovery from stale targets and uncertain effects"
     ),
     guide!("packages", "Inspect installed packages"),
+    guide!("recording", "Short authorized window recordings"),
 ];
 
 fn list_guides() -> ListResourcesResult {
@@ -160,6 +207,20 @@ fn list_guides() -> ListResourcesResult {
     )
 }
 
+// Compatibility for clients that expose tools but cannot invoke MCP resource
+// endpoints. Only exact embedded guide names, never paths, dynamic media,
+// application data or execution of the documented procedures.
+fn guide_tool_output(name: &str) -> Result<ToolOutput, ToolError> {
+    let guide = GUIDES
+        .iter()
+        .find(|g| g.uri.strip_prefix("hyprland://guide/") == Some(name))
+        .ok_or_else(|| ToolError::new("invalid_argument", "Unknown static guide"))?;
+    Ok(ToolOutput::json(json!({
+        "state": "NO_EFFECT", "guide": name, "uri": guide.uri,
+        "mime_type": "text/markdown", "text": guide.text,
+    })))
+}
+
 fn read_guide(uri: &str) -> Result<ReadResourceResult, ErrorData> {
     let guide = GUIDES
         .iter()
@@ -170,11 +231,20 @@ fn read_guide(uri: &str) -> Result<ReadResourceResult, ErrorData> {
     ]))
 }
 
+// Canonical, exact opaque UUIDs only. No percent decoding, filesystem paths,
+// queries, fragments or resource aliases.
+fn recording_resource_id(uri: &str) -> Option<&str> {
+    let id = uri.strip_prefix("hyprland://recording/")?;
+    let parsed = uuid::Uuid::parse_str(id).ok()?;
+    (parsed.to_string() == id).then_some(id)
+}
+
 #[derive(Clone, Copy)]
 enum Domain {
     Desktop,
     Input,
     Accessibility,
+    Recording,
     Core,
 }
 
@@ -197,7 +267,9 @@ fn entry<T: JsonSchema + serde::de::DeserializeOwned>(
 ) -> Entry {
     let schema =
         serde_json::to_value(schemars::schema_for!(T)).expect("Schemars schema serializes to JSON");
-    let schema = schema.as_object().expect("object schema").clone();
+    let mut schema = schema.as_object().expect("object schema").clone();
+    // Tagged unions use oneOf; MCP requires the top-level input type to remain object.
+    schema.entry("type").or_insert_with(|| json!("object"));
     let annotations = ToolAnnotations::new().read_only(!mutate);
     Entry {
         tool: Tool::new(name, desc, schema)
@@ -212,15 +284,15 @@ fn entry<T: JsonSchema + serde::de::DeserializeOwned>(
 fn catalog() -> Vec<Entry> {
     use Domain::*;
     vec![
-        entry::<Empty>(
+        entry::<DesktopStatus>(
             "desktop_status",
-            "Report desktop availability and backend capability limits.",
+            "Report desktop availability and limits, or read one static procedural guide by optional guide name (no desktop observation).",
             Desktop,
             false,
         ),
         entry::<Cancel>(
             "desktop_cancel",
-            "Request best-effort cancellation by typed operation ID (integer:1 or string:1). Running backends are not interrupted; effect may occur.",
+            "Request best-effort cancellation by typed operation ID (integer:1 or string:1). Supported async loops stop at cooperative checkpoints; submitted native actions cannot be interrupted. Effect may occur.",
             Core,
             false,
         ),
@@ -302,6 +374,12 @@ fn catalog() -> Vec<Entry> {
             Desktop,
             false,
         ),
+        entry::<RecordingArgs>(
+            "recording",
+            "Manage explicitly authorized silent scoped window clips: start (1–150s, 1–5fps, confirm=true), status, stop, frame, delete. No audio, continuous capture, region or arbitrary paths.",
+            Recording,
+            true,
+        ),
         entry::<Pointer>(
             "move_pointer",
             "Move the shared cursor within an exact fresh window observation.",
@@ -322,7 +400,7 @@ fn catalog() -> Vec<Entry> {
         ),
         entry::<Scroll>(
             "scroll",
-            "Scroll vertically or horizontally in a fresh observed window.",
+            "Scroll vertically in a fresh observed window; horizontal scroll is unsupported and rejected before input.",
             Input,
             true,
         ),
@@ -404,8 +482,11 @@ impl Drop for OperationGuard {
 pub struct DesktopServer {
     entries: Vec<Entry>,
     slots: Arc<Semaphore>,
+    video_read_slot: Arc<Semaphore>,
+    recording_stop_slot: Arc<Semaphore>,
     in_flight: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     session_id: String,
+    legacy_http: bool,
 }
 
 impl Default for DesktopServer {
@@ -419,9 +500,62 @@ impl DesktopServer {
         Self {
             entries: catalog(),
             slots: Arc::new(Semaphore::new(8)),
+            video_read_slot: Arc::new(Semaphore::new(1)),
+            recording_stop_slot: Arc::new(Semaphore::new(1)),
             in_flight: Arc::new(Mutex::new(HashMap::new())),
             session_id: uuid::Uuid::new_v4().to_string(),
+            legacy_http: false,
         }
+    }
+
+    pub fn new_http() -> Self {
+        Self {
+            legacy_http: true,
+            ..Self::new()
+        }
+    }
+
+    fn acquire_operation_slot(
+        &self,
+        priority_stop: bool,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit, ToolError> {
+        let slots = if priority_stop {
+            &self.recording_stop_slot
+        } else {
+            &self.slots
+        };
+        Arc::clone(slots).try_acquire_owned().map_err(|_| {
+            ToolError::new(
+                "busy",
+                if priority_stop {
+                    "Another recording stop request is pending; observe status"
+                } else {
+                    "Local operation capacity reached"
+                },
+            )
+        })
+    }
+}
+
+#[derive(Debug)]
+struct OperationPolicy {
+    mutate: bool,
+    desktop_lock: bool,
+    priority_stop: bool,
+}
+
+fn operation_policy(
+    domain: Domain,
+    declared_mutate: bool,
+    action: Option<&str>,
+) -> OperationPolicy {
+    let recording = matches!(domain, Domain::Recording);
+    let mutate = declared_mutate && !(recording && matches!(action, Some("status" | "frame")));
+    OperationPolicy {
+        mutate,
+        // Clip control modifies the in-memory registry, not physical desktop input.
+        desktop_lock: mutate && !(recording && matches!(action, Some("stop" | "delete"))),
+        priority_stop: recording && action == Some("stop"),
     }
 }
 
@@ -566,7 +700,7 @@ fn success_response(
     }
     let mut content = vec![ContentBlock::text(serialized)];
     if let Some((bytes, mime)) = output.image {
-        if bytes.len() > 16 * 1024 * 1024 || !matches!(mime.as_str(), "image/jpeg" | "image/png") {
+        if bytes.len() > 5 * 1024 * 1024 || !matches!(mime.as_str(), "image/jpeg" | "image/png") {
             return error_response(
                 name,
                 id,
@@ -579,10 +713,36 @@ fn success_response(
     }
     let mut result = CallToolResult::success(content);
     result.structured_content = Some(receipt);
+    if serde_json::to_vec(&result).map_or(true, |bytes| {
+        bytes.len() > crate::http::MAX_ENCODED_RESPONSE - 1024
+    }) {
+        return error_response(
+            name,
+            id,
+            start,
+            if mutate { "UNKNOWN" } else { "NO_EFFECT" },
+            ToolError::new(
+                "backend_failed",
+                "Encoded MCP result exceeds response envelope limit",
+            ),
+        );
+    }
     result.into()
 }
 
 impl ServerHandler for DesktopServer {
+    fn supported_protocol_versions(&self) -> std::borrow::Cow<'static, [ProtocolVersion]> {
+        if self.legacy_http {
+            std::borrow::Cow::Borrowed(&[
+                ProtocolVersion::V_2025_03_26,
+                ProtocolVersion::V_2025_06_18,
+                ProtocolVersion::V_2025_11_25,
+            ])
+        } else {
+            std::borrow::Cow::Borrowed(ProtocolVersion::KNOWN_VERSIONS)
+        }
+    }
+
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().enable_resources().build())
             .with_server_info(Implementation::new("hyprland-mcp", env!("CARGO_PKG_VERSION")))
@@ -600,7 +760,20 @@ impl ServerHandler for DesktopServer {
                 None,
             ));
         }
-        Ok(list_guides())
+        let mut list = list_guides();
+        for (id, size) in crate::recording::completed_recordings().await {
+            let uri = format!("hyprland://recording/{id}");
+            if recording_resource_id(&uri).is_some() && (1..=7 * 1024 * 1024).contains(&size) {
+                list.resources.push(
+                    Resource::new(uri, format!("recording-{id}"))
+                        .with_title("Completed authorized window recording")
+                        .with_description("Current-session, silent MP4; expires or can be deleted.")
+                        .with_mime_type("video/mp4")
+                        .with_size(size as u64),
+                );
+            }
+        }
+        Ok(list)
     }
 
     async fn read_resource(
@@ -608,6 +781,27 @@ impl ServerHandler for DesktopServer {
         request: ReadResourceRequestParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, ErrorData> {
+        if let Some(id) = recording_resource_id(&request.uri) {
+            // One bounded video read at a time; no generic URI-to-file mapping.
+            let _permit = self
+                .video_read_slot
+                .try_acquire()
+                .map_err(|_| ErrorData::internal_error("Video resource transfer busy", None))?;
+            let bytes = crate::recording::read_video(id).await.map_err(|_| {
+                ErrorData::resource_not_found("Recording unavailable in this session", None)
+            })?;
+            if bytes.is_empty() || bytes.len() > 7 * 1024 * 1024 {
+                return Err(ErrorData::resource_not_found(
+                    "Recording unavailable in this session",
+                    None,
+                ));
+            }
+            return Ok(ReadResourceResult::new(vec![
+                ResourceContents::blob(STANDARD.encode(bytes), request.uri)
+                    .with_mime_type("video/mp4"),
+            ])
+            .into());
+        }
         Ok(read_guide(&request.uri)?.into())
     }
 
@@ -660,6 +854,14 @@ impl ServerHandler for DesktopServer {
                 ToolError::new("invalid_argument", "Invalid or oversized tool arguments"),
             ));
         }
+        if name == "desktop_status"
+            && let Some(guide) = args["guide"].as_str()
+        {
+            return Ok(match guide_tool_output(guide) {
+                Ok(output) => success_response(&name, &id, start, false, output),
+                Err(error) => error_response(&name, &id, start, "NO_EFFECT", error),
+            });
+        }
         if matches!(entry.domain, Domain::Core) {
             let target = args["operation_id"].as_str().unwrap_or_default();
             let op = self
@@ -675,8 +877,8 @@ impl ServerHandler for DesktopServer {
                     start,
                     false,
                     ToolOutput::json(
-                        json!({"operation_id":target,"cancellation_requested":true,"cancellation_state":"REQUESTED_NOT_INTERRUPTED",
-                        "state":"NO_EFFECT","note":"Running backend may finish; no already delivered action can be reversed."}),
+                        json!({"operation_id":target,"cancellation_requested":true,"cancellation_state":"REQUESTED_COOPERATIVE",
+                        "state":"NO_EFFECT","note":"Supported async loops check the flag before further effects. Native calls may finish; no already delivered action can be reversed."}),
                     ),
                 ));
             }
@@ -688,14 +890,16 @@ impl ServerHandler for DesktopServer {
                 ToolError::new("not_found", "No active operation with that ID"),
             ));
         }
-        let Ok(permit) = Arc::clone(&self.slots).try_acquire_owned() else {
-            return Ok(error_response(
-                &name,
-                &id,
-                start,
-                "NO_EFFECT",
-                ToolError::new("busy", "Local operation capacity reached"),
-            ));
+        let domain = entry.domain;
+        let action = if matches!(domain, Domain::Recording) {
+            args.get("action").and_then(Value::as_str)
+        } else {
+            None
+        };
+        let policy = operation_policy(domain, entry.mutate, action);
+        let permit = match self.acquire_operation_slot(policy.priority_stop) {
+            Ok(permit) => permit,
+            Err(error) => return Ok(error_response(&name, &id, start, "NO_EFFECT", error)),
         };
         let cancel = Arc::new(AtomicBool::new(false));
         {
@@ -718,28 +922,51 @@ impl ServerHandler for DesktopServer {
             in_flight: Arc::clone(&self.in_flight),
             id: id.clone(),
         };
-        let domain = entry.domain;
-        let mutate = entry.mutate;
-        let n = name.clone();
+        let mutate = policy.mutate;
+        let needs_desktop_lock = policy.desktop_lock;
+        let backend_name = match action {
+            Some("start") => "record_start",
+            Some("status") => "record_status",
+            Some("stop") => "record_stop",
+            Some("frame") => "record_frame",
+            Some("delete") => "record_delete",
+            _ => name.as_str(),
+        }
+        .to_string();
+        let mut args = args;
+        if matches!(domain, Domain::Recording) {
+            args.as_object_mut()
+                .expect("validated object")
+                .remove("action");
+        }
+        let n = backend_name;
         let flag = Arc::clone(&cancel);
         // Keep the operation and lock alive until all backend work completes, even
         // if the transport caller times out. Never replay an uncertain mutation.
         let task = tokio::spawn(async move {
             let _permit = permit;
             let _guard = guard;
-            let _lock = if mutate { Some(mutation_lock()?) } else { None };
+            let _lock = if needs_desktop_lock {
+                Some(mutation_lock()?)
+            } else {
+                None
+            };
             if flag.load(Ordering::Acquire) {
                 return Err(ToolError::new(
                     "cancelled",
                     "Operation cancelled before dispatch",
                 ));
             }
-            match domain {
-                Domain::Desktop => crate::desktop::call(&n, args).await,
-                Domain::Input => crate::input::call(&n, args).await,
-                Domain::Accessibility => crate::accessibility::call(&n, args).await,
-                Domain::Core => unreachable!(),
-            }
+            crate::domain::with_cancellation(flag, async move {
+                match domain {
+                    Domain::Desktop => crate::desktop::call(&n, args).await,
+                    Domain::Input => crate::input::call(&n, args).await,
+                    Domain::Accessibility => crate::accessibility::call(&n, args).await,
+                    Domain::Recording => crate::recording::call(&n, args).await,
+                    Domain::Core => unreachable!(),
+                }
+            })
+            .await
         });
         let result = tokio::select! {
             _ = context.ct.cancelled() => {
@@ -756,6 +983,9 @@ impl ServerHandler for DesktopServer {
                 return Ok(error_response(&name, &id, start, state, error));
             }
             _ => {
+                // A timed out caller requests cooperation but never drops the
+                // detached task's lease, lock or mandatory input cleanup.
+                cancel.store(true, Ordering::Release);
                 return Ok(error_response(
                     &name,
                     &id,
@@ -784,7 +1014,10 @@ impl ServerHandler for DesktopServer {
             && let Some(obj) = output.data.as_object_mut()
         {
             obj.insert("session_id".into(), json!(self.session_id));
-            obj.insert("cancellation".into(), json!({"queued":"cancel_before_dispatch","in_flight":"request_only_not_interrupted","timeout":"effect_unknown_lock_retained_until_backend_returns"}));
+            obj.insert("transport".into(), json!({"mode":if self.legacy_http {"private_http_exclusive"} else {"stdio"},"max_encoded_response_bytes":crate::http::MAX_ENCODED_RESPONSE,"max_image_bytes":5*1024*1024,"max_video_bytes":7*1024*1024}));
+            obj.insert("cancellation".into(), json!({"queued":"cancel_before_dispatch","in_flight":"cooperative_checkpoints_only_native_calls_not_interrupted","timeout":"effect_unknown_lock_retained_until_backend_returns"}));
+            obj.insert("scroll".into(), json!({"vertical":"conditional; verified on eligible synthetic fixture","horizontal":"unsupported_no_effect"}));
+            obj.insert("recording".into(), json!({"request_only":true,"window_scope":true,"max_duration_seconds":150,"max_fps":5,"max_video_bytes":7*1024*1024,"audio":false,"continuous":false,"region_supported":false,"transport":"session MP4 resource; timestamped frame fallback","availability":"conditional; see recording start result","start_acknowledgement":"unverified_until_status_completed","stop_priority":"reserved_slot_no_desktop_lock"}));
         }
         Ok(success_response(&name, &id, start, mutate, output))
     }
@@ -796,7 +1029,7 @@ mod tests {
     #[test]
     fn all_tool_ids_unique_and_no_shell() {
         let entries = catalog();
-        assert_eq!(entries.len(), 29);
+        assert_eq!(entries.len(), 30);
         let mut names = std::collections::HashSet::new();
         for entry in entries {
             assert!(names.insert(entry.tool.name.clone()));
@@ -807,7 +1040,7 @@ mod tests {
     #[test]
     fn guides_are_static_exact_and_nonempty() {
         let list = list_guides();
-        assert_eq!(list.resources.len(), 10);
+        assert_eq!(list.resources.len(), 11);
         let mut uris = std::collections::HashSet::new();
         for resource in list.resources {
             assert!(uris.insert(resource.uri.clone()));
@@ -826,7 +1059,103 @@ mod tests {
         ] {
             assert!(read_guide(uri).is_err());
         }
-        assert_eq!(catalog().len(), 29);
+        assert_eq!(catalog().len(), 30);
+    }
+    #[test]
+    fn recording_stop_keeps_reserved_capacity_without_desktop_lock() {
+        let server = DesktopServer::new();
+        let common: Vec<_> = (0..8)
+            .map(|_| server.acquire_operation_slot(false).unwrap())
+            .collect();
+        assert_eq!(
+            server.acquire_operation_slot(false).unwrap_err().code,
+            "busy"
+        );
+        let stop = operation_policy(Domain::Recording, true, Some("stop"));
+        assert!(stop.mutate && stop.priority_stop && !stop.desktop_lock);
+        let stop_lease = server.acquire_operation_slot(stop.priority_stop).unwrap();
+        assert_eq!(
+            server.acquire_operation_slot(true).unwrap_err().code,
+            "busy"
+        );
+        let delete = operation_policy(Domain::Recording, true, Some("delete"));
+        assert!(delete.mutate && !delete.desktop_lock && !delete.priority_stop);
+        let start = operation_policy(Domain::Recording, true, Some("start"));
+        assert!(start.mutate && start.desktop_lock && !start.priority_stop);
+        drop(stop_lease);
+        assert!(server.acquire_operation_slot(true).is_ok());
+        drop(common);
+        assert!(server.acquire_operation_slot(false).is_ok());
+    }
+    #[test]
+    fn video_resource_ids_are_exact_opaque_identifiers() {
+        let id = "bc1d1623-47af-475a-bd11-0178ac07c281";
+        assert_eq!(
+            recording_resource_id(&format!("hyprland://recording/{id}")),
+            Some(id)
+        );
+        for uri in [
+            "file:///etc/passwd",
+            "hyprland://recording/../test",
+            "hyprland://recording/%2e%2e",
+            "hyprland://recording/nonexistent",
+            "hyprland://recording/bc1d1623-47af-475a-bd11-0178ac07c281?raw",
+            "hyprland://recording/BC1D1623-47AF-475A-BD11-0178AC07C281",
+        ] {
+            assert!(recording_resource_id(uri).is_none());
+        }
+        let entry = catalog()
+            .into_iter()
+            .find(|e| e.tool.name == "recording")
+            .unwrap();
+        assert!((entry.validate)(
+            &json!({"action":"start","window_id":"synthetic","duration_seconds":2,"fps":3,"confirm":true})
+        ));
+        assert!((entry.validate)(
+            &json!({"action":"start","window_id":"synthetic","duration_seconds":2,"confirm":true})
+        ));
+        assert!(!(entry.validate)(
+            &json!({"action":"start","window_id":"synthetic","duration_seconds":2,"fps":3,"confirm":true,"output_path":"/tmp/forbidden"})
+        ));
+        assert!((entry.validate)(
+            &json!({"action":"status","recording_id":id})
+        ));
+        assert!(!(entry.validate)(
+            &json!({"action":"status","recording_id":id,"confirm":true})
+        ));
+        assert!(!(entry.validate)(&json!({"recording_id":id})));
+        assert!(!(entry.validate)(&json!({"action":"invent"})));
+        assert_eq!(entry.tool.input_schema["type"], "object");
+    }
+    #[test]
+    fn guide_tool_uses_exact_canonical_resource_bytes() {
+        let entry = catalog()
+            .into_iter()
+            .find(|e| e.tool.name == "desktop_status")
+            .unwrap();
+        assert!((entry.validate)(&json!({})));
+        for guide in GUIDES {
+            let name = guide.uri.strip_prefix("hyprland://guide/").unwrap();
+            assert!((entry.validate)(&json!({"guide":name})));
+            let output = guide_tool_output(name).unwrap();
+            let resource = serde_json::to_value(read_guide(guide.uri).unwrap().contents).unwrap();
+            assert_eq!(output.data["state"], "NO_EFFECT");
+            assert_eq!(output.data["uri"], resource[0]["uri"]);
+            assert_eq!(output.data["text"], resource[0]["text"]);
+            assert_eq!(output.data["mime_type"], resource[0]["mimeType"]);
+            assert!(output.image.is_none());
+        }
+        for invalid in [
+            "../overview",
+            "unknown",
+            "hyprland://guide/overview",
+            "hyprland://recording/bc1d1623-47af-475a-bd11-0178ac07c281",
+            "file:///etc/passwd",
+        ] {
+            assert!(!(entry.validate)(&json!({"guide":invalid})));
+            assert!(guide_tool_output(invalid).is_err());
+        }
+        assert_eq!(catalog().len(), 30);
     }
     #[test]
     fn all_tools_advertise_receipt_schema() {
@@ -901,6 +1230,31 @@ mod tests {
     }
 
     #[test]
+    fn cancellation_effect_receipts_are_conservative() {
+        let before = error_response(
+            "click",
+            "integer:4",
+            Instant::now(),
+            error_state(true, "cancelled"),
+            ToolError::new("cancelled", "No dispatch"),
+        );
+        let after = error_response(
+            "drag",
+            "integer:5",
+            Instant::now(),
+            error_state(true, "uncertain_effect"),
+            ToolError::new("uncertain_effect", "Cancellation after possible dispatch"),
+        );
+        let CallToolResponse::Complete(before) = before else {
+            panic!("expected complete")
+        };
+        let CallToolResponse::Complete(after) = after else {
+            panic!("expected complete")
+        };
+        assert_eq!(before.structured_content.unwrap()["state"], "NO_EFFECT");
+        assert_eq!(after.structured_content.unwrap()["state"], "UNKNOWN");
+    }
+    #[test]
     fn stale_preflight_is_no_effect() {
         assert_eq!(error_state(true, "stale"), "NO_EFFECT");
         assert_eq!(error_state(true, "uncertain_effect"), "UNKNOWN");
@@ -921,6 +1275,35 @@ mod tests {
         };
         let encoded = serde_json::to_value(result).unwrap();
         assert_eq!(encoded["structuredContent"]["state"], "APPLIED_UNVERIFIED");
+    }
+    #[test]
+    fn tunnel_envelope_rejects_combined_oversized_payload() {
+        let oversized = success_response(
+            "capture",
+            "integer:1",
+            Instant::now(),
+            false,
+            ToolOutput::image(
+                json!({"data":"x".repeat(1900*1024)}),
+                vec![0; 5 * 1024 * 1024],
+                "image/jpeg",
+            ),
+        );
+        let CallToolResponse::Complete(result) = oversized else {
+            panic!("expected complete")
+        };
+        assert_eq!(result.is_error, Some(true));
+        let raw_too_large = success_response(
+            "capture",
+            "integer:2",
+            Instant::now(),
+            false,
+            ToolOutput::image(json!({}), vec![0; 5 * 1024 * 1024 + 1], "image/jpeg"),
+        );
+        let CallToolResponse::Complete(result) = raw_too_large else {
+            panic!("expected complete")
+        };
+        assert_eq!(result.is_error, Some(true));
     }
     #[test]
     fn image_mime_and_size_are_bounded() {

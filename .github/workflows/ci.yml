@@ -21,3 +21,4 @@ jobs:
       - run: cargo build --locked
       - run: python3 tests/accessibility_identity.py
       - run: python3 tests/e2e_mcp.py --binary target/debug/hyprland-mcp --contract-only
+      - run: python3 tests/http_mcp.py --binary target/debug/hyprland-mcp

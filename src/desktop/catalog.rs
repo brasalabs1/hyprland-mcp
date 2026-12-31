@@ -299,6 +299,7 @@ pub(super) async fn call(name: &str, args: &Value) -> Result<ToolOutput, ToolErr
             {
                 return Err(err("stale", "Desktop entry identity changed before launch"));
             }
+            check_cancel()?;
             command("gio", &["launch", path], 8192, 4)
                 .await
                 .map_err(|_| {

@@ -146,6 +146,19 @@ fn stale(msg: &str) -> ToolError {
 fn unsupported(msg: &str) -> ToolError {
     ToolError::new("unsupported", msg)
 }
+fn cancellation_status(requested: bool, possible_effect: bool) -> Result<(), ToolError> {
+    if requested {
+        return Err(if possible_effect {
+            uncertain("Cancellation requested after possible input; observe before retrying")
+        } else {
+            ToolError::new("cancelled", "Cancellation requested before input dispatch")
+        });
+    }
+    Ok(())
+}
+fn ensure_not_cancelled(possible_effect: bool) -> Result<(), ToolError> {
+    cancellation_status(crate::cancellation_requested(), possible_effect)
+}
 fn ensure_deadline(deadline: Instant, possible_effect: bool) -> Result<(), ToolError> {
     if Instant::now() >= deadline {
         return Err(if possible_effect {
@@ -374,9 +387,12 @@ async fn move_checked(
     p: Point,
     expected: Option<Rect>,
 ) -> Result<Rect, ToolError> {
+    ensure_not_cancelled(false)?;
     let (r, x, y, width, height) = check_point(id, snapshot, p, expected).await?;
+    ensure_not_cancelled(false)?;
     ptr.move_to(x, y, width, height)?;
     sleep(Duration::from_millis(30)).await;
+    ensure_not_cancelled(true)?;
     let current = check_point(id, snapshot, p, Some(r))
         .await
         .map_err(|_| uncertain("Focus or target geometry changed after pointer move"))?;
@@ -388,6 +404,7 @@ async fn move_checked(
     {
         return Err(uncertain("Pointer move sent but observed cursor differs"));
     }
+    ensure_not_cancelled(true)?;
     Ok(r)
 }
 
@@ -397,6 +414,7 @@ async fn verify_before_button(
     p: Point,
     r: Rect,
 ) -> Result<(), ToolError> {
+    ensure_not_cancelled(true)?;
     let (_, x, y, _, _) = check_point(id, snapshot, p, Some(r))
         .await
         .map_err(|_| uncertain("Pointer moved but target changed before button event"))?;
@@ -413,9 +431,24 @@ async fn verify_before_button(
     if rect(&w).map_err(|_| uncertain("Target geometry unavailable before action"))? != r {
         return Err(uncertain("Target geometry changed before action"));
     }
+    ensure_not_cancelled(true)?;
     Ok(())
 }
 
+fn validate_scroll(axis: &Axis, amount: i32) -> Result<(), ToolError> {
+    // Horizontal compositor protocol delivery was observed but the GTK target
+    // effect could not be verified with wheel, continuous or finger sources.
+    // Refuse before creating a device, moving the pointer or emitting events.
+    if matches!(axis, Axis::Horizontal) {
+        return Err(unsupported(
+            "Horizontal scroll application effect is not verified",
+        ));
+    }
+    if amount == 0 || !(-10..=10).contains(&amount) {
+        return Err(invalid("Scroll amount must be nonzero and within ±10"));
+    }
+    Ok(())
+}
 fn validate_text(s: &str) -> Result<(), ToolError> {
     if s.is_empty() || s.len() > 4096 || s.chars().any(char::is_control) {
         return Err(invalid(
@@ -498,6 +531,7 @@ fn validate_key(a: &KeyArgs) -> Result<(), ToolError> {
     Ok(())
 }
 async fn wtype(id: &str, args: &[String], text: Option<&str>) -> Result<(), ToolError> {
+    ensure_not_cancelled(false)?;
     let w = desktop::active_target(id).await?;
     visible_native(&w)?;
     crate::accessibility::require_nonsensitive_focus(id).await?;
@@ -512,6 +546,9 @@ async fn wtype(id: &str, args: &[String], text: Option<&str>) -> Result<(), Tool
     } else {
         std::process::Stdio::null()
     });
+    ensure_not_cancelled(false)?;
+    // Once spawned, do not interrupt midway through a modifier/key sequence.
+    // Cancellation remains request-only until bounded process completion.
     let mut child = cmd
         .spawn()
         .map_err(|_| unsupported("wtype virtual keyboard helper unavailable"))?;
@@ -545,6 +582,7 @@ async fn wtype(id: &str, args: &[String], text: Option<&str>) -> Result<(), Tool
     desktop::active_target(id)
         .await
         .map_err(|_| uncertain("Focus changed after keyboard dispatch"))?;
+    ensure_not_cancelled(true)?;
     Ok(())
 }
 
@@ -713,11 +751,13 @@ async fn send_ipc(mut stream: tokio::net::UnixStream, command: &str) -> Result<V
     .map_err(|_| uncertain("Background key batch I/O failed; do not replay"))
 }
 async fn directed_key(id: &str, key: &str, mods: &str, deadline: Instant) -> Result<(), ToolError> {
+    ensure_not_cancelled(false)?;
     ensure_deadline(deadline, false)?;
     desktop::require_unlocked().await?;
     // Never reuse the accessibility validation across keys: an event handler may
     // navigate to a different field, including a sensitive control.
     crate::accessibility::require_nonsensitive_focus(id).await?;
+    ensure_not_cancelled(false)?;
     ensure_deadline(deadline, false)?;
     let w = desktop::resolve_window(id).await?;
     if w["mapped"].as_bool() != Some(true) || w["xwayland"].as_bool() != Some(false) {
@@ -737,6 +777,7 @@ async fn directed_key(id: &str, key: &str, mods: &str, deadline: Instant) -> Res
     .await
     .map_err(|_| ToolError::new("deadline_exceeded", "Hyprland connection timeout"))?
     .map_err(|_| unsupported("Hyprland socket unavailable"))?;
+    ensure_not_cancelled(false)?;
     ensure_deadline(deadline, false)?;
     let mut guard = ReleaseGuard {
         window_id: id.to_owned(),
@@ -761,6 +802,7 @@ async fn directed_key(id: &str, key: &str, mods: &str, deadline: Instant) -> Res
         }));
     }
     guard.armed = false;
+    ensure_not_cancelled(true)?;
     Ok(())
 }
 
@@ -776,6 +818,7 @@ fn normalize_optional_nulls(args: &mut Value) {
 
 pub async fn call(name: &str, mut args: Value) -> Result<ToolOutput, ToolError> {
     normalize_optional_nulls(&mut args);
+    ensure_not_cancelled(false)?;
     match name {
         "move_pointer" => {
             let a: MoveArgs = parse(args)?;
@@ -796,8 +839,11 @@ pub async fn call(name: &str, mut args: Value) -> Result<ToolOutput, ToolError> 
             let r = move_checked(&ptr, &a.window_id, &a.snapshot_id, a.point, None).await?;
             for _ in 0..a.count {
                 verify_before_button(&a.window_id, &a.snapshot_id, a.point, r).await?;
+                ensure_not_cancelled(true)?;
                 ptr.press(a.button.code())?;
+                // Release always runs, even when cancellation arrived after press.
                 ptr.release()?;
+                ensure_not_cancelled(true)?;
             }
             Ok(ack(name, &a.window_id, "wayland_virtual_pointer"))
         }
@@ -809,6 +855,7 @@ pub async fn call(name: &str, mut args: Value) -> Result<ToolOutput, ToolError> 
             let deadline = Instant::now() + Duration::from_secs(10);
             let mut baseline = None;
             for p in &a.points {
+                ensure_not_cancelled(false)?;
                 let (r, ..) = timeout(
                     deadline.saturating_duration_since(Instant::now()),
                     check_point(&a.window_id, &a.snapshot_id, *p, baseline),
@@ -829,11 +876,16 @@ pub async fn call(name: &str, mut args: Value) -> Result<ToolOutput, ToolError> 
             ensure_deadline(deadline, true)?;
             verify_before_button(&a.window_id, &a.snapshot_id, a.points[0], r).await?;
             ensure_deadline(deadline, true)?;
+            ensure_not_cancelled(true)?;
             ptr.press(a.button.code())?;
             let delay =
                 Duration::from_millis(u64::from(a.duration_ms) / (a.points.len() as u64 - 1));
             for p in &a.points[1..] {
                 sleep(delay).await;
+                if let Err(e) = ensure_not_cancelled(true) {
+                    let _ = ptr.release();
+                    return Err(e);
+                }
                 if !matches!(
                     timeout(
                         deadline.saturating_duration_since(Instant::now()),
@@ -849,24 +901,26 @@ pub async fn call(name: &str, mut args: Value) -> Result<ToolOutput, ToolError> 
                 }
             }
             ptr.release()?;
+            ensure_not_cancelled(true)?;
             Ok(ack(name, &a.window_id, "wayland_virtual_pointer"))
         }
         "scroll" => {
             let a: ScrollArgs = parse(args)?;
-            if a.amount == 0 || !(-10..=10).contains(&a.amount) {
-                return Err(invalid("Scroll amount must be nonzero and within ±10"));
-            }
+            validate_scroll(&a.axis, a.amount)?;
             check_point(&a.window_id, &a.snapshot_id, a.point, None).await?;
             let move_ptr = open_pointer().await?;
             let r = move_checked(&move_ptr, &a.window_id, &a.snapshot_id, a.point, None).await?;
             // The previously validated C backend uses a fresh wheel device after
             // disposing the absolute-motion device. Preserve that lifecycle here.
             drop(move_ptr);
+            ensure_not_cancelled(true)?;
             let wheel = open_pointer().await.map_err(|_| {
                 uncertain("Cursor moved but wheel device unavailable; inspect before retrying")
             })?;
             verify_before_button(&a.window_id, &a.snapshot_id, a.point, r).await?;
-            wheel.scroll(matches!(a.axis, Axis::Horizontal), a.amount)?;
+            ensure_not_cancelled(true)?;
+            wheel.scroll_vertical(a.amount)?;
+            ensure_not_cancelled(true)?;
             Ok(ack(name, &a.window_id, "wayland_virtual_pointer"))
         }
         "type_text" => {
@@ -878,7 +932,7 @@ pub async fn call(name: &str, mut args: Value) -> Result<ToolOutput, ToolError> 
                     Ok(ToolOutput::json(
                         json!({"operation":name,"window_id":a.window_id,
                         "backend":"wtype_stdin_virtual_keyboard","state":"APPLIED_UNVERIFIED",
-                        "verification":"Shared keyboard dispatch; focus was checked before/after, not continuously. Prefer set_element_text for exact semantic targets; inspect effect before retrying"}),
+                        "verification":"Shared keyboard dispatch; focus checked before/after, not continuously; cancellation during helper execution is request-only. Prefer set_element_text for exact semantic targets; inspect effect before retrying"}),
                     ))
                 }
                 Delivery::Background => {
@@ -899,6 +953,7 @@ pub async fn call(name: &str, mut args: Value) -> Result<ToolOutput, ToolError> 
                         .collect::<Result<Vec<_>, _>>()?;
                     let deadline = Instant::now() + Duration::from_secs(10);
                     for (i, (key, mods)) in keys.into_iter().enumerate() {
+                        ensure_not_cancelled(i != 0)?;
                         ensure_deadline(deadline, i != 0)?;
                         // Validate keymap and sensitive focus again before each dispatch.
                         let result = async {
@@ -1027,6 +1082,29 @@ mod tests {
         let mut c = json!({"window_id":"x","snapshot_id":"s","point":{"x":1,"y":1},"button":null,"count":null});
         normalize_optional_nulls(&mut c);
         assert_eq!(parse::<ClickArgs>(c).unwrap().count, 1);
+    }
+    #[test]
+    fn scroll_preflight_rejects_unverified_horizontal_and_bad_amounts() {
+        assert_eq!(
+            validate_scroll(&Axis::Horizontal, 1).unwrap_err().code,
+            "unsupported"
+        );
+        assert!(validate_scroll(&Axis::Vertical, 1).is_ok());
+        assert!(validate_scroll(&Axis::Vertical, -10).is_ok());
+        assert!(validate_scroll(&Axis::Vertical, 0).is_err());
+        assert!(validate_scroll(&Axis::Vertical, 11).is_err());
+    }
+    #[test]
+    fn cancellation_distinguishes_no_effect_and_uncertain() {
+        assert!(cancellation_status(false, true).is_ok());
+        assert_eq!(
+            cancellation_status(true, false).unwrap_err().code,
+            "cancelled"
+        );
+        assert_eq!(
+            cancellation_status(true, true).unwrap_err().code,
+            "uncertain_effect"
+        );
     }
     #[test]
     fn deadline_distinguishes_no_effect_and_uncertain() {

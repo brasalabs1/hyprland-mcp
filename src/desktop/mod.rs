@@ -325,8 +325,15 @@ pub async fn active_target(id: &str) -> Result<Value, ToolError> {
     }
     Ok(w)
 }
+pub(super) fn check_cancel() -> Result<(), ToolError> {
+    if crate::cancellation_requested() {
+        return Err(err("cancelled", "Operation cancelled before effect"));
+    }
+    Ok(())
+}
 pub async fn dispatch(expr: &str) -> Result<(), ToolError> {
     require_unlocked().await?;
+    check_cancel()?;
     // Internal only: expr must be generated from fixed format + validated address/numbers.
     let b = command("hyprctl", &["dispatch", expr], 8192, 3)
         .await
@@ -575,6 +582,7 @@ async fn wait_for(args: &Value) -> Result<ToolOutput, ToolError> {
     }
     let result = timeout(Duration::from_millis(ms), async {
         loop {
+            check_cancel()?;
             let list = query("clients").await?;
             let w = list
                 .as_array()
@@ -606,6 +614,9 @@ async fn wait_for(args: &Value) -> Result<ToolOutput, ToolError> {
     Ok(ToolOutput::json(
         json!({"state":"NO_EFFECT","backend":"hyprland-ipc","predicate":pred,"matched":matched,"window_id":id}),
     ))
+}
+pub async fn capture_window_for_recording(args: Value) -> Result<ToolOutput, ToolError> {
+    capture::capture("capture_window", &args, false).await
 }
 pub async fn call(name: &str, args: Value) -> Result<ToolOutput, ToolError> {
     match name {
@@ -715,7 +726,7 @@ pub async fn call(name: &str, args: Value) -> Result<ToolOutput, ToolError> {
             window_action(name, &args).await
         }
         "capture_screen" | "capture_region" | "capture_window" => {
-            capture::capture(name, &args).await
+            capture::capture(name, &args, true).await
         }
         "list_apps" | "launch_app" | "list_packages" | "package_info" => {
             catalog::call(name, &args).await

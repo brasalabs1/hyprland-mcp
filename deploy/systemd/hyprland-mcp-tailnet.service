@@ -1,0 +1,16 @@
+[Unit]
+Description=Authenticated Hyprland MCP on the private Tailscale interface
+PartOf=hyprland-mcp-session.target
+After=hyprland-mcp-session-watch.service
+ConditionPathExists=%h/.config/hyprland-mcp/tailnet.token
+
+[Service]
+Type=simple
+EnvironmentFile=%h/.config/hyprland-mcp/tailnet.env
+ExecStart=%h/.local/bin/hyprland-mcp-tailnet-start
+Restart=always
+RestartSec=3
+UMask=0077
+NoNewPrivileges=true
+KillMode=control-group
+TimeoutStopSec=10

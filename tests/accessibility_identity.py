@@ -9,9 +9,19 @@ require_same = bridge["require_same"]
 require_unique_index = bridge["require_unique_index"]
 BridgeError = bridge["BridgeError"]
 interaction_allowed = bridge["interaction_allowed"]
+require_exact_window = bridge["require_exact_window"]
 
 
 class IndexIdentityTests(unittest.TestCase):
+    def test_missing_accessibility_app_distinct_from_window_identity(self):
+        for apps, windows, code in [(0, 0, "unsupported"), (1, 0, "not_found"),
+                                    (1, 2, "ambiguous"), (2, 1, "ambiguous")]:
+            with self.subTest(apps=apps, windows=windows):
+                with self.assertRaises(BridgeError) as caught:
+                    require_exact_window(apps, windows)
+                self.assertEqual(caught.exception.code, code)
+        require_exact_window(1, 1)
+
     def test_reordered_actions_rejected(self):
         original = [fingerprint("activate"), fingerprint("dismiss")]
         with self.assertRaises(BridgeError) as caught:

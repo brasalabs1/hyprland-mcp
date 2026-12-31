@@ -151,16 +151,8 @@ async fn invoke(request: &Value, mutation: bool) -> Result<Value, ToolError> {
     Ok(result["result"].clone())
 }
 
-fn target(window: &Value) -> Result<(u64, String), ToolError> {
-    let pid = window["pid"]
-        .as_u64()
-        .filter(|x| *x > 0)
-        .ok_or_else(|| error("unsupported", "Window process identity unavailable"))?;
-    let title = window["title"]
-        .as_str()
-        .filter(|x| !x.is_empty() && x.len() <= 1024)
-        .ok_or_else(|| error("unsupported", "Window title identity unavailable"))?;
-    // Never inspect terminal/password-manager surfaces via this adapter.
+pub(crate) fn require_nonsensitive_class(window: &Value) -> Result<(), ToolError> {
+    // Never inspect terminal/password-manager surfaces via this adapter or recording.
     let class = window["class"].as_str().unwrap_or("").to_lowercase();
     if [
         "keepass",
@@ -181,6 +173,19 @@ fn target(window: &Value) -> Result<(u64, String), ToolError> {
             "Sensitive or terminal surface is not eligible",
         ));
     }
+    Ok(())
+}
+
+fn target(window: &Value) -> Result<(u64, String), ToolError> {
+    let pid = window["pid"]
+        .as_u64()
+        .filter(|x| *x > 0)
+        .ok_or_else(|| error("unsupported", "Window process identity unavailable"))?;
+    let title = window["title"]
+        .as_str()
+        .filter(|x| !x.is_empty() && x.len() <= 1024)
+        .ok_or_else(|| error("unsupported", "Window title identity unavailable"))?;
+    require_nonsensitive_class(window)?;
     Ok((pid, title.to_owned()))
 }
 
@@ -331,6 +336,12 @@ pub async fn call(name: &str, args: Value) -> Result<ToolOutput, ToolError> {
         if lock.remove(observation_id).is_none() {
             return Err(error("stale", "Observation already consumed"));
         }
+    }
+    if crate::cancellation_requested() {
+        return Err(error(
+            "cancelled",
+            "Cancellation requested before accessibility dispatch",
+        ));
     }
     let result = invoke(&request, true).await?;
     Ok(ToolOutput::json(

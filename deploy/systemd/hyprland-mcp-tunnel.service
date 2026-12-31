@@ -1,0 +1,16 @@
+[Unit]
+Description=Private OpenAI Secure MCP Tunnel for the authorized owner
+PartOf=hyprland-mcp-session.target
+After=hyprland-mcp-session-watch.service
+ConditionPathExists=%h/.config/hyprland-mcp/tunnel-runtime.key
+
+[Service]
+Type=simple
+EnvironmentFile=%h/.config/hyprland-mcp/tunnel.env
+ExecStart=%h/.local/bin/tunnel-client run --profile hyprland-mcp-jarvis --control-plane.http-proxy ${MCP_CONTROL_PROXY} --health.listen-addr 127.0.0.1:0 --health.url-file %t/hyprland-mcp-tunnel.url
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=true
+KillMode=control-group
+TimeoutStopSec=10

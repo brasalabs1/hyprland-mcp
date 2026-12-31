@@ -1,0 +1,5 @@
+[Unit]
+Description=Authorized Hyprland MCP services for the current graphical session
+BindsTo=hyprland-mcp-session-watch.service
+After=hyprland-mcp-session-watch.service
+Wants=hyprland-mcp-http.service hyprland-mcp-tunnel.service hyprland-mcp-tailnet.service

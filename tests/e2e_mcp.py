@@ -18,9 +18,10 @@ TOOLS = set("""desktop_status desktop_cancel list_monitors list_workspaces
 list_windows active_window focus_workspace focus_window move_window resize_window
 set_window_state close_window capture_screen capture_region capture_window
 move_pointer click drag scroll type_text press_key accessibility_tree activate_element
-set_element_text list_apps launch_app list_packages package_info wait_for""".split())
+set_element_text list_apps launch_app list_packages package_info wait_for
+recording""".split())
 GUIDES = {"hyprland://guide/"+name for name in
-          "overview apps windows vision input accessibility tabs background recovery packages".split()}
+          "overview apps windows vision input accessibility tabs background recovery packages recording".split()}
 MAX_LINE = 24 * 1024 * 1024
 STATES = {"NO_EFFECT", "APPLIED_UNVERIFIED", "APPLIED_VERIFIED", "UNKNOWN"}
 
@@ -141,11 +142,11 @@ def until(poll, timeout=4.0):
     raise AssertionError("observable postcondition timed out")
 
 class Fixture:
-    def __init__(self, root, token):
+    def __init__(self, root, token, script="gtk_probe.py"):
         self.title = 'HYPR-MCP-PROBE-' + token
         self.events = root / (token+'.jsonl')
         self.events.touch(mode=0o600)
-        self.p = subprocess.Popen([sys.executable, str(Path(__file__).parent/"fixtures/gtk_probe.py"),
+        self.p = subprocess.Popen([sys.executable, str(Path(__file__).parent/"fixtures"/script),
                                    "--events",str(self.events),"--token",token],
                                   stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
         self.id = None
@@ -242,10 +243,10 @@ def resources_suite(c, report, test_file):
         assert "result" in response, "resource listing rejected"
         result=response["result"]
         found=result["resources"]
-        assert len(found)==10 and {r["uri"] for r in found}==GUIDES
+        assert len(found)==11 and {r["uri"] for r in found}==GUIDES
         assert not result.get("nextCursor"), "unexpected resource pagination"
         assert all(r.get("mimeType")=="text/markdown" and r.get("name") for r in found)
-    report.run("exact 10 static Markdown resource descriptors",listing)
+    report.run("exact 11 static Markdown resource descriptors",listing)
     for uri in sorted(GUIDES):
         def read(uri=uri):
             response=c.rpc("resources/read",{"uri":uri})
@@ -255,9 +256,15 @@ def resources_suite(c, report, test_file):
             assert contents[0].get("mimeType")=="text/markdown"
             assert isinstance(contents[0].get("text"),str) and contents[0]["text"].strip()
             assert "blob" not in contents[0]
-        report.run("resource read "+uri.rsplit("/",1)[-1],read)
+            name=uri.rsplit("/",1)[-1]
+            fallback,_=c.call("desktop_status",{"guide":name})
+            assert fallback=={"state":"NO_EFFECT","guide":name,"uri":uri,"mime_type":"text/markdown","text":contents[0]["text"]},"guide fallback differs from canonical resource"
+        report.run("resource + desktop_status fallback read "+uri.rsplit("/",1)[-1],read)
     for uri,description in [
         ("hyprland://guide/unknown","unregistered guide"),
+        ("hyprland://recording/nonexistent","invalid recording ID"),
+        ("hyprland://recording/00000000-0000-4000-8000-000000000000","unknown canonical recording"),
+        ("hyprland://recording/../guide/overview","recording traversal"),
         ("hyprland://guide/../overview","literal traversal"),
         ("hyprland://guide/%2e%2e/overview","encoded traversal"),
         (test_file.as_uri(),"local file URI")]:
@@ -265,14 +272,16 @@ def resources_suite(c, report, test_file):
             response=c.rpc("resources/read",{"uri":uri})
             assert "error" in response and "result" not in response,"unlisted URI accepted"
         report.run("resource rejects "+description,reject)
+    for guide in ("unknown","../overview","hyprland://guide/overview","hyprland://recording/00000000-0000-4000-8000-000000000000",test_file.as_uri()):
+        report.run("guide fallback rejects unknown/path/dynamic input",lambda guide=guide:c.call("desktop_status",{"guide":guide},negative=True))
 
 def desktop_suite(c, report, pointer=False):
     original=active(c)
     fixtures=[]
     with tempfile.TemporaryDirectory(prefix="hyprmcp-probes-") as td:
         try:
-            def start_fixture():
-                probe=Fixture(Path(td), "T"+secrets.token_hex(6))
+            def start_fixture(script="gtk_probe.py"):
+                probe=Fixture(Path(td), "T"+secrets.token_hex(6), script)
                 fixtures.append(probe)
                 probe.wait(lambda r:r["event"]=="ready")
                 probe.find(c)
@@ -287,6 +296,16 @@ def desktop_suite(c, report, pointer=False):
                 assert f.count("text")>before
                 require_active(c,f)
             report.run("foreground text receipt",foreground_text)
+            def active_directed_key():
+                require_active(c,f)
+                prior=[r for r in f.records() if r["event"]=="text"]
+                before=len(prior)
+                expected=prior[-1]["value"]+"a" if prior else "a"
+                c.call("press_key",{"window_id":f.id,"key":"a","delivery":"background"})
+                until(lambda:f.count("text")>before)
+                f.wait(lambda r:r["event"]=="text" and r["value"]==expected)
+                require_active(c,f)
+            report.run("directed key route with active verified synthetic target",active_directed_key)
             g=start_fixture()
             require_active(c,g)
             # Only synthetic windows are ever focused or mutated.
@@ -373,6 +392,14 @@ def desktop_suite(c, report, pointer=False):
                 assert c.call("wait_for",{"window_id":f.id,"predicate":"closed","timeout_ms":100})[0]["matched"] is False
             report.run("wait_for focused and closed-negative",wait_focused)
             report.run("active window PNG dimensions",lambda:capture(c,f,"png"))
+            def focus_current_workspace():
+                require_active(c,f)
+                before=active(c)
+                ws=before[1]
+                if not isinstance(ws,int) or ws<=0: raise Unsupported("fixture workspace not a regular workspace")
+                c.call("focus_workspace",{"workspace_id":ws})
+                assert active(c)==before
+            report.run("focus_workspace idempotent current fixture workspace (no switch)",focus_current_workspace)
             # The exact point schema is local frame coordinates, snapshot validated by backend.
             def point_action(kind):
                 require_active(c,f)
@@ -381,7 +408,7 @@ def desktop_suite(c, report, pointer=False):
                     raise Unsupported("window-only snapshot not pointer eligible; no screen capture")
                 w=f.find(c)
                 geom=f.wait(lambda r:r["event"]=="geometry" and r["width"]==w["size"][0] and r["height"]==w["size"][1])
-                x,y,width,height=geom["button"]
+                x,y,width,height=geom["scroll_area" if kind=="scroll" else "button"]
                 point={"x":int(x+width/2),"y":int(y+height/2)}
                 assert 0<=point["x"]<geom["width"] and 0<=point["y"]<geom["height"]
                 before=f.count("button" if kind=="click" else "scroll")
@@ -391,6 +418,12 @@ def desktop_suite(c, report, pointer=False):
                 require_active(c,f)
                 c.call(kind,args)
                 until(lambda:f.count("button" if kind=="click" else "scroll")>before)
+                if kind=="scroll":
+                    receipt=next(r for r in reversed(f.records()) if r["event"]=="scroll")
+                    assert receipt["dy"]>0 and receipt["dx"]==0,"wrong vertical wheel direction/axis"
+                    pos=receipt.get("position")
+                    if pos is not None:
+                        assert abs(pos[0]-point["x"])<=3 and abs(pos[1]-point["y"])<=3,"wheel receipt not at observed wheel target"
                 require_active(c,f)
             def extra_pointer(kind):
                 require_active(c,f)
@@ -414,13 +447,47 @@ def desktop_suite(c, report, pointer=False):
                     until(lambda:f.count("drag_end")==before+1)
                     f.wait(lambda r:r["event"]=="drag_end" and r["dx"]>=7 and r["dy"]>=2)
                 require_active(c,f)
+            def move_pointer():
+                require_active(c,f)
+                frame=capture(c,f)
+                if frame.get("pointer_eligible") is not True:
+                    raise Unsupported("window-only snapshot not pointer eligible")
+                w=f.find(c)
+                geom=f.wait(lambda r:r["event"]=="geometry" and [r["width"],r["height"]]==w["size"])
+                x,y,width,height=geom["drag_area"]
+                point={"x":int(x+width/2),"y":int(y+height/2)}
+                c.call("move_pointer",{"window_id":f.id,"snapshot_id":frame["snapshot_id"],"point":point})
+                # Independent compositor query; only cursor coordinates are read.
+                expected=(w["at"][0]+point["x"],w["at"][1]+point["y"])
+                def verify():
+                    q=subprocess.run(["hyprctl","-j","cursorpos"],capture_output=True,check=True,text=True,timeout=2)
+                    coords=json.loads(q.stdout)
+                    return abs(coords["x"]-expected[0])<=1 and abs(coords["y"]-expected[1])<=1
+                until(verify)
+                require_active(c,f)
             if pointer:
+                report.run("move_pointer exact compositor coordinate",move_pointer)
                 report.run("foreground native click receipt",lambda:point_action("click"))
-                report.run("foreground native scroll receipt",lambda:point_action("scroll"))
+                report.record("NOT_TESTED","complex GTK fixture wheel callback",
+                              "prior A/B observed Wayland delivery but neither Rust nor C induced complex widget callback; minimal fixture verifies end-to-end")
                 report.run("foreground native right click receipt",lambda:extra_pointer("right"))
                 report.run("foreground native drag displacement and release",lambda:extra_pointer("drag"))
             else:
                 report.record("NOT_TESTED","pointer events","requires exact eligible window-only snapshot; never capture other windows")
+            def window_mode(mode,bit):
+                require_active(c,f)
+                before=f.find(c)
+                assert before["fullscreen"]==0,"fixture unexpectedly already fullscreen/maximized"
+                try:
+                    c.call("set_window_state",{"window_id":f.id,mode:True})
+                    until(lambda:f.find(c)["fullscreen"] & bit)
+                    require_active(c,f)
+                finally:
+                    if f.find(c)["fullscreen"] & bit:
+                        c.call("set_window_state",{"window_id":f.id,mode:False})
+                        until(lambda:f.find(c)["fullscreen"]==0)
+            report.run("maximize synthetic window round trip",lambda:window_mode("maximized",1))
+            report.run("fullscreen synthetic window round trip",lambda:window_mode("fullscreen",2))
             # Stale ID should fail after exact probe window closes.
             dead=f.id
             def close():
@@ -434,7 +501,56 @@ def desktop_suite(c, report, pointer=False):
             f.close()
             until(lambda: not c.call("list_windows",{"app":"org.hyprmcp.Probe"+f.title.split("-")[-1]})[0]["windows"])
             report.run("stale exact window ID rejected",lambda:c.call("focus_window",{"window_id":dead},negative=True))
-            report.record("NOT_TESTED","focus workspace / fullscreen / maximize / cancel",
+            if pointer:
+                g.close()
+                until(lambda:not c.call("list_windows",{"app":"org.hyprmcp.Probe"+g.title.split("-")[-1]})[0]["windows"])
+                def minimal_scroll():
+                    wheel=start_fixture("scroll_probe.py")
+                    w=wheel.find(c)
+                    require_active(c,wheel)
+                    # Wayland maps the toplevel before the first captureable
+                    # buffer. Wait for actual GTK layout and a short settle;
+                    # retry only explicit NO_EFFECT capture backend failure,
+                    # never an input operation or uncertain effect.
+                    wheel.wait(lambda r:r["event"]=="geometry" and r["width"]>0 and r["height"]>0)
+                    time.sleep(.4)
+                    require_active(c,wheel)
+                    w=wheel.find(c)
+                    baseline=(w["at"],w["size"],w["workspace_id"],w["window_id"])
+                    deadline=time.monotonic()+1.6
+                    for attempt in range(3):
+                        require_active(c,wheel)
+                        latest=wheel.find(c)
+                        assert (latest["at"],latest["size"],latest["workspace_id"],latest["window_id"])==baseline, "wheel fixture changed geometry or identity before capture"
+                        try:
+                            frame=capture(c,wheel)
+                            break
+                        except AssertionError as e:
+                            if (not str(e).startswith("capture_window: backend_failed (NO_EFFECT)")
+                                    or attempt==2 or time.monotonic()>=deadline):
+                                raise
+                            time.sleep(.2)
+                    if frame.get("pointer_eligible") is not True:
+                        raise Unsupported("minimal fixture window-only snapshot not pointer eligible")
+                    width,height=w["size"]
+                    point={"x":width//2,"y":height//2}
+                    geom=wheel.wait(lambda r:r["event"]=="geometry")
+                    x,y,bw,bh=geom["box"]
+                    # Center of the observed compositor window must be inside
+                    # the synthetic content, with a margin from all edges.
+                    assert x+4<point["x"]<x+bw-4 and y+4<point["y"]<y+bh-4
+                    assert abs(frame["logical_rect"]["width"]-width)<=1 and abs(frame["logical_rect"]["height"]-height)<=1
+                    before=wheel.count("scroll")
+                    require_active(c,wheel)
+                    c.call("scroll",{"window_id":wheel.id,"snapshot_id":frame["snapshot_id"],
+                                     "point":point,"axis":"vertical","amount":1})
+                    until(lambda:wheel.count("scroll")>before)
+                    r=next(r for r in reversed(wheel.records()) if r["event"]=="scroll")
+                    assert r["dx"]==0 and r["dy"]==1,"wrong discrete wheel effect"
+                    require_active(c,wheel)
+                    wheel.close()
+                report.run("foreground native scroll exact minimal GTK receipt",minimal_scroll)
+            report.record("NOT_TESTED","switch to a different workspace / cancellation of in-flight mutation",
                           "not exercised in this E2E run; no coverage claimed")
             report.record("NOT_TESTED","full screen/region","capture only the synthetic window, never unrelated pixels")
         finally:
@@ -471,16 +587,33 @@ def main():
         c.initialize()
         tools=c.rpc("tools/list")["result"]["tools"]
         names=[t["name"] for t in tools]
-        assert len(names)==29 and set(names)==TOOLS, "tool catalog differs from expected 29 unique names"
+        assert len(names)==30 and set(names)==TOOLS, "tool catalog differs from expected 30 unique names"
         for tool in tools:
             assert tool.get("inputSchema",{}).get("type")=="object", "non-object input schema"
-        report.record("PASS","MCP initialize + exact 29 tool schemas")
+        report.record("PASS","MCP initialize + exact 30 tool schemas")
         # A disposable canary is used for the file: URI negative instead of querying real files.
         canary=data/"resource-canary.txt"
         canary.write_text("synthetic-resource-canary")
         resources_suite(c,report,canary)
         report.run("unknown tool rejected",lambda:c.call("__invalid_tool__",negative=True))
         report.run("unknown arg rejected",lambda:c.call("desktop_status",{"unexpected":True},negative=True))
+        report.run("cancel unknown operation rejected with no effect",lambda:c.call("desktop_cancel",{"operation_id":"string:synthetic-invalid-id"},negative=True))
+        fake_recording="00000000-0000-4000-8000-000000000000"
+        for action in ("status","stop","delete"):
+            report.run("recording "+action+" unknown ID rejected",lambda a=action:c.call("recording",{"action":a,"recording_id":fake_recording},negative=True))
+        report.run("recording frame invalid ID rejected",lambda:c.call("recording",{"action":"frame","recording_id":fake_recording,"timestamp_seconds":0},negative=True))
+        report.run("recording start false confirmation rejected",lambda:c.call("recording",{"action":"start","window_id":"synthetic-invalid-target","duration_seconds":2,"fps":2,"confirm":False},negative=True))
+        report.run("recording start absent confirmation rejected",lambda:c.call("recording",{"action":"start","window_id":"synthetic-invalid-target","duration_seconds":2,"fps":2},negative=True))
+        report.run("recording 151s duration rejected",lambda:c.call("recording",{"action":"start","window_id":"synthetic-invalid-target","duration_seconds":151,"fps":2,"confirm":True},negative=True))
+        def optional_fps():
+            # Schema accepts omitted fps, but the synthetic unknown target must
+            # still be rejected before any recording starts.
+            data,_=c.call("recording",{"action":"start","window_id":"synthetic-invalid-target","duration_seconds":2,"confirm":True},negative=True)
+            assert data is not None and data["error"]["code"] not in ("invalid_argument","uncertain_effect"),"omitted fps rejected as invalid arguments"
+        report.run("recording optional fps accepted by schema, nonexistent target denied",optional_fps)
+        report.run("recording unknown action rejected",lambda:c.call("recording",{"action":"synthetic-invalid"},negative=True))
+        report.run("recording unknown argument rejected",lambda:c.call("recording",{"action":"status","recording_id":fake_recording,"unexpected":1},negative=True))
+        assert not {"record_start","record_status","record_stop","record_frame","record_delete"} & set(names), "legacy recording tools exposed"
         def oversized_frame():
             # The frame limit may reject before the JSON-RPC ID was read. Pipeline
             # the next valid frame, then require both the rejection and real recovery.
@@ -504,7 +637,7 @@ def main():
                 if rid==good_id:
                     assert not list_seen and "result" in response
                     names=[t["name"] for t in response["result"]["tools"]]
-                    assert len(names)==29 and set(names)==TOOLS,"MCP framing did not recover after rejection"
+                    assert len(names)==30 and set(names)==TOOLS,"MCP framing did not recover after rejection"
                     list_seen=True
                 elif rid in (None,bad_id) and "error" in response:
                     assert not error_seen and "result" not in response

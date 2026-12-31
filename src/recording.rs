@@ -15,7 +15,7 @@ use tokio::{
     time::{Instant, sleep, timeout},
 };
 
-const VIDEO_CAP: usize = 8 * 1024 * 1024;
+const VIDEO_CAP: usize = 7 * 1024 * 1024;
 const FRAME_CAP: usize = 2 * 1024 * 1024;
 const TTL: Duration = Duration::from_secs(600);
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -95,7 +95,11 @@ fn status(c: &Clip) -> Value {
         "fps":c.fps, "requested_duration_seconds":c.seconds,
         "audio":false, "ttl_seconds":TTL.as_secs(), "storage":"session_memory",
         "sampling":"best_effort_frames; playback duration may be shorter than wall-clock time",
-        "freshness":"toplevel buffer freshness is not guaranteed; selected window must remain visible"
+        "freshness":"toplevel buffer freshness is not guaranteed; selected window must remain visible",
+        "privacy":"known sensitive classes/focus are rejected where observable; no automatic pixel redaction; select non-sensitive test content only",
+        "start_receipt":"registration only; first video frame and encoder output are not yet verified",
+        "stop_method":"use recording action stop with recording_id; cancelling a completed start request is not a stop"
+
     });
     match &c.state {
         ClipState::Recording => {
@@ -137,7 +141,38 @@ async fn visible_window(id: &str) -> Result<Value, ToolError> {
             "Recording target must remain visible and mapped; hidden capture is not supported",
         ));
     }
-    Ok(w)
+    crate::accessibility::require_nonsensitive_class(&w)?;
+    // AT-SPI does not expose all custom/inactive controls. Only a known sensitive
+    // observation or changed/locked target is a definitive deny; missing/incomplete
+    // discovery is not a claim of safety. Selected content must be non-sensitive.
+    if let Ok(result) = timeout(
+        Duration::from_millis(500),
+        crate::accessibility::require_nonsensitive_focus(id),
+    )
+    .await
+        && let Err(error) = result
+        && !focus_unknown(&error)
+    {
+        return Err(error);
+    }
+    desktop::require_unlocked().await?;
+    let after = desktop::resolve_window(id).await?;
+    crate::accessibility::require_nonsensitive_class(&after)?;
+    if after["visible"] != true
+        || after["hidden"] != false
+        || after["stableId"] != w["stableId"]
+        || after["size"] != w["size"]
+    {
+        return Err(err("stale", "Recording target changed during focus guard"));
+    }
+    Ok(after)
+}
+
+fn focus_unknown(error: &ToolError) -> bool {
+    matches!(
+        error.code.as_str(),
+        "unsupported" | "backend_failed" | "deadline_exceeded" | "not_found"
+    )
 }
 
 fn spawn_encoder(fps: u64) -> Result<Child, ToolError> {
@@ -433,6 +468,28 @@ fn completed(id: &str) -> Result<(Arc<Vec<u8>>, f64, u64), ToolError> {
     }
 }
 
+fn same_live_video(c: &Option<Clip>, id: &str, video: &Arc<Vec<u8>>) -> bool {
+    c.as_ref().is_some_and(|c| {
+        c.id == id
+            && match &c.state {
+                ClipState::Complete {
+                    video: current,
+                    finished,
+                    ..
+                } => finished.elapsed() < TTL && Arc::ptr_eq(current, video),
+                _ => false,
+            }
+    })
+}
+
+fn recheck_live_video(id: &str, video: &Arc<Vec<u8>>) -> Result<(), ToolError> {
+    let g = registry()?;
+    if !same_live_video(&g, id, video) {
+        return Err(err("not_found", "Clip deleted or expired during read"));
+    }
+    Ok(())
+}
+
 pub fn shutdown() {
     if let Ok(mut g) = registry() {
         if let Some(c) = g.as_ref() {
@@ -447,6 +504,7 @@ pub async fn read_video(id: &str) -> Result<Vec<u8>, ToolError> {
     let (video, _, _) = completed(id)?;
     let bytes = (*video).clone();
     desktop::require_unlocked().await?;
+    recheck_live_video(id, &video)?;
     Ok(bytes)
 }
 
@@ -555,7 +613,7 @@ pub async fn call(name: &str, args: Value) -> Result<ToolOutput, ToolError> {
                 state: ClipState::Recording,
             };
             let mut response = status(&clip);
-            response["state"] = json!("APPLIED_VERIFIED");
+            response["state"] = json!("APPLIED_UNVERIFIED");
             *g = Some(clip);
             tokio::spawn(run(
                 recording_id,
@@ -576,6 +634,9 @@ pub async fn call(name: &str, args: Value) -> Result<ToolOutput, ToolError> {
             let changed = {
                 let g = registry()?;
                 let c = lookup(&g, id)?;
+                if crate::domain::cancellation_requested() {
+                    return Err(err("cancelled", "Stop cancelled before effect"));
+                }
                 matches!(&c.state, ClipState::Recording) && !c.stop.swap(true, Ordering::AcqRel)
             };
             let deadline = Instant::now() + FINALIZE_TIMEOUT;
@@ -608,8 +669,9 @@ pub async fn call(name: &str, args: Value) -> Result<ToolOutput, ToolError> {
                     )
                 })?;
             let sampled_timestamp = (ts * fps as f64).floor() / fps as f64;
-            let bytes = extract_frame(video, sampled_timestamp).await?;
+            let bytes = extract_frame(video.clone(), sampled_timestamp).await?;
             desktop::require_unlocked().await?;
+            recheck_live_video(id, &video)?;
             Ok(ToolOutput::image(
                 json!({"state":"NO_EFFECT","recording_id":id,"timestamp_seconds":ts,"sampled_timestamp_seconds":sampled_timestamp}),
                 bytes,
@@ -655,6 +717,54 @@ mod tests {
             assert!(validate_start(&bad).is_err());
         }
     }
+    #[test]
+    fn sensitive_or_stale_focus_never_falls_back_to_unobserved() {
+        assert!(!focus_unknown(&err("permission_denied", "known sensitive")));
+        assert!(!focus_unknown(&err("stale", "identity changed")));
+        assert!(focus_unknown(&err("unsupported", "unknown")));
+        assert!(
+            crate::accessibility::require_nonsensitive_class(
+                &json!({"class":"org.keepassxc.KeePassXC"})
+            )
+            .is_err()
+        );
+        assert!(
+            crate::accessibility::require_nonsensitive_class(&json!({"class":"kitty"})).is_err()
+        );
+    }
+
+    #[test]
+    fn live_video_requires_same_id_and_generation_and_unexpired_arc() {
+        let bytes = Arc::new(vec![1]);
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut c = Some(Clip {
+            id: id.clone(),
+            window_id: "test".into(),
+            fps: 1,
+            seconds: 1,
+            started: Instant::now(),
+            stop: Arc::new(AtomicBool::new(false)),
+            state: ClipState::Complete {
+                video: bytes.clone(),
+                frames: 1,
+                elapsed_ms: 1000,
+                finished: Instant::now(),
+            },
+        });
+        assert!(same_live_video(&c, &id, &bytes));
+        assert!(!same_live_video(&c, "other", &bytes));
+        assert!(!same_live_video(&c, &id, &Arc::new(vec![1])));
+        if let Some(Clip {
+            state: ClipState::Complete { finished, .. },
+            ..
+        }) = c.as_mut()
+        {
+            *finished = Instant::now() - TTL;
+        }
+        assert!(!same_live_video(&c, &id, &bytes));
+        assert!(!same_live_video(&None, &id, &bytes));
+    }
+
     #[test]
     fn canonical_ids_only() {
         assert!(valid_id("01234567-89ab-cdef-0123-456789abcdef"));
