@@ -249,7 +249,14 @@ async fn encode(
     fps: u64,
     seconds: u64,
     stop: Arc<AtomicBool>,
+    cancelled: Option<Arc<AtomicBool>>,
 ) -> Result<(Vec<u8>, u64, u64), ToolError> {
+    if cancelled
+        .as_ref()
+        .is_some_and(|f| f.load(Ordering::Acquire))
+    {
+        return Err(err("cancelled", "Start request cancelled"));
+    }
     let mut child = spawn_encoder(fps)?;
     let stdin = child
         .stdin
@@ -262,6 +269,11 @@ async fn encode(
     let started = Instant::now();
     let end = started + Duration::from_secs(seconds);
     let interval = Duration::from_secs_f64(1. / fps as f64);
+    let is_cancelled = || {
+        cancelled
+            .as_ref()
+            .is_some_and(|f| f.load(Ordering::Acquire))
+    };
     let feed = async {
         let mut stdin = stdin;
         let mut frames = 0_u64;
@@ -270,6 +282,9 @@ async fn encode(
         while frames < fps * seconds && !stop.load(Ordering::Acquire) && Instant::now() < end {
             if next > Instant::now() {
                 sleep(next.saturating_duration_since(Instant::now())).await;
+            }
+            if is_cancelled() {
+                return Err(err("cancelled", "Start request cancelled; clip discarded"));
             }
             if stop.load(Ordering::Acquire) || Instant::now() >= end {
                 break;
@@ -281,6 +296,9 @@ async fn encode(
                 return Err(err("stale", "Recording target was resized; clip discarded"));
             }
             dims = Some(shape);
+            if is_cancelled() {
+                return Err(err("cancelled", "Start request cancelled; clip discarded"));
+            }
             if stop.load(Ordering::Acquire) || Instant::now() >= end {
                 break;
             }
@@ -306,6 +324,9 @@ async fn encode(
             .wait()
             .await
             .map_err(|_| err("backend_failed", "Encoder wait failed"))?;
+        if is_cancelled() {
+            return Err(err("cancelled", "Start request cancelled; clip discarded"));
+        }
         if !status.success() || video.get(4..8) != Some(b"ftyp") {
             return Err(err(
                 "backend_failed",
@@ -319,8 +340,26 @@ async fn encode(
         .map_err(|_| err("deadline_exceeded", "Recording encoder deadline exceeded"))?
 }
 
-async fn run(id: String, window_id: String, seconds: u64, fps: u64, stop: Arc<AtomicBool>) {
-    let result = encode(&window_id, fps, seconds, stop).await;
+async fn run(
+    id: String,
+    window_id: String,
+    seconds: u64,
+    fps: u64,
+    stop: Arc<AtomicBool>,
+    cancelled: Option<Arc<AtomicBool>>,
+) {
+    let result = encode(&window_id, fps, seconds, stop, cancelled.clone()).await;
+    if cancelled
+        .as_ref()
+        .is_some_and(|f| f.load(Ordering::Acquire))
+    {
+        if let Ok(mut g) = registry()
+            && g.as_ref().is_some_and(|c| c.id == id)
+        {
+            *g = None;
+        }
+        return;
+    }
     if let Ok(mut g) = registry()
         && let Some(c) = g.as_mut().filter(|c| c.id == id)
     {
@@ -518,7 +557,14 @@ pub async fn call(name: &str, args: Value) -> Result<ToolOutput, ToolError> {
             let mut response = status(&clip);
             response["state"] = json!("APPLIED_VERIFIED");
             *g = Some(clip);
-            tokio::spawn(run(recording_id, id.to_owned(), seconds, fps, stop));
+            tokio::spawn(run(
+                recording_id,
+                id.to_owned(),
+                seconds,
+                fps,
+                stop,
+                crate::domain::cancellation_token(),
+            ));
             Ok(ToolOutput::json(response))
         }
         "record_status" => {
