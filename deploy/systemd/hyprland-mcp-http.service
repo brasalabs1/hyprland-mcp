@@ -1,0 +1,16 @@
+[Unit]
+Description=Authenticated private Hyprland MCP HTTP
+PartOf=hyprland-mcp-session.target
+After=hyprland-mcp-session-watch.service
+ConditionPathExists=%h/.config/hyprland-mcp/http.token
+
+[Service]
+Type=simple
+EnvironmentFile=%h/.config/hyprland-mcp/http.env
+ExecStart=%h/.local/bin/hyprland-mcp --http --port ${MCP_PORT} --token-file %h/.config/hyprland-mcp/http.token
+Restart=always
+RestartSec=3
+UMask=0077
+NoNewPrivileges=true
+KillMode=control-group
+TimeoutStopSec=10

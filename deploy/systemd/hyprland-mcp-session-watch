@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+: "${XDG_RUNTIME_DIR:?missing session runtime directory}"
+: "${WAYLAND_DISPLAY:?missing Wayland display}"
+: "${HYPRLAND_INSTANCE_SIGNATURE:?missing Hyprland session}"
+case "$WAYLAND_DISPLAY" in ""|*/*) exit 1;; esac
+socket="$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY"
+test -S "$socket"
+timeout 3s hyprctl -j monitors >/dev/null
+while test -S "$socket" && timeout 3s hyprctl -j monitors >/dev/null 2>&1; do sleep 3; done
+systemctl --user stop --no-block hyprland-mcp-session.target

@@ -1,0 +1,9 @@
+[Unit]
+Description=Stop Hyprland MCP when the selected Wayland session ends
+PartOf=hyprland-mcp-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/hyprland-mcp-session-watch
+UMask=0077
+NoNewPrivileges=true

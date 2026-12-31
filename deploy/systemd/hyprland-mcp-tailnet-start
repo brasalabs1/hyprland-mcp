@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+: "${MCP_TAILNET_PORT:?missing port}"
+: "${MCP_TAILNET_HOST:?missing configured MagicDNS host}"
+ip=$(timeout 5s tailscale ip -4)
+# The binary independently verifies the interface's assigned CGNAT address
+# and enforces SO_BINDTODEVICE=tailscale0, exact Host and the bearer.
+exec "$HOME/.local/bin/hyprland-mcp" --http --tailnet-ip "$ip" --port "$MCP_TAILNET_PORT" --token-file "$HOME/.config/hyprland-mcp/tailnet.token" --proxy-host "$MCP_TAILNET_HOST:$MCP_TAILNET_PORT"

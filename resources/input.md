@@ -1,0 +1,6 @@
+# Precise pointer and keyboard input
+- Get exact active visible window_id and fresh pointer-eligible snapshot_id. Convert selected screenshot pixel to window-relative logical point (guide vision). move_pointer/click/vertical scroll use {window_id,snapshot_id,point:{x,y}}; click optional button/count (1–2), scroll axis:"vertical", amount ±1..10. Horizontal scroll is unsupported before events.
+- Shared cursor: do not inject while user's conflicting action is underway. If geometry/focus changes or overlap exists, stop; obtain new observation.
+- Prefer set_element_text for unique non-sensitive editable node. type_text {window_id,text,delivery:"foreground"} sends printable single-line text (1–4096 UTF-8 bytes), only if target's focused element is uniquely proven non-sensitive. No implicit Return. Background is limited to guarded ASCII, ≤64 bytes.
+- press_key {window_id,key,modifiers?,delivery?,allow_submit?}; set allow_submit:true only for specifically authorized submission/close/destructive shortcut. Do not type credentials or unknown fields.
+- drag {window_id,snapshot_id,points,duration_ms,button?}: 2–64 window-relative points, 10–1200 ms. Inspect release/intended effect. UNKNOWN never means retry.
