@@ -43,10 +43,10 @@ fn param<'a>(args: &'a Value, name: &str) -> Result<&'a str, ToolError> {
 }
 fn bound(args: &Value, name: &str, default: u64, min: u64, max: u64) -> Result<u64, ToolError> {
     let n = match args.get(name) {
-        Some(v) => v
+        Some(v) if !v.is_null() => v
             .as_u64()
             .ok_or_else(|| error("invalid_argument", "Invalid numeric parameter"))?,
-        None => default,
+        _ => default,
     };
     if !(min..=max).contains(&n) {
         return Err(error(
@@ -174,7 +174,7 @@ fn target(window: &Value) -> Result<(u64, String), ToolError> {
         "wezterm",
     ]
     .iter()
-    .any(|p| class.contains(p))
+    .any(|p| class.contains(*p))
     {
         return Err(error(
             "permission_denied",
@@ -184,7 +184,31 @@ fn target(window: &Value) -> Result<(u64, String), ToolError> {
     Ok((pid, title.to_owned()))
 }
 
+/// Best-effort AT-SPI guard for an exact target's focused element. Unknown or
+/// incomplete focus discovery is denied; a successful result does not prove
+/// custom/inaccessible controls cannot contain secrets.
+pub async fn require_nonsensitive_focus(window_id: &str) -> Result<(), ToolError> {
+    crate::desktop::require_unlocked().await?;
+    let window = crate::desktop::resolve_window(window_id).await?;
+    let (pid, title) = target(&window)?;
+    invoke(
+        &json!({"op":"focused_guard","pid":pid,"title":title}),
+        false,
+    )
+    .await?;
+    crate::desktop::require_unlocked().await?;
+    let after = crate::desktop::resolve_window(window_id).await?;
+    if target(&after)? != (pid, title) {
+        return Err(error(
+            "stale",
+            "Window changed during focused element guard",
+        ));
+    }
+    Ok(())
+}
+
 pub async fn call(name: &str, args: Value) -> Result<ToolOutput, ToolError> {
+    crate::desktop::require_unlocked().await?;
     let window_id = param(&args, "window_id")?;
     let window = crate::desktop::resolve_window(window_id).await?;
     let (pid, title) = target(&window)?;
@@ -197,6 +221,7 @@ pub async fn call(name: &str, args: Value) -> Result<ToolOutput, ToolError> {
             false,
         )
         .await?;
+        let truncated = result["truncated"].as_bool().unwrap_or(true);
         let entries = result["nodes"]
             .as_array_mut()
             .ok_or_else(|| error("backend_failed", "Invalid AT-SPI node list"))?;
@@ -214,6 +239,7 @@ pub async fn call(name: &str, args: Value) -> Result<ToolOutput, ToolError> {
         }
         let observation_id = uuid::Uuid::new_v4().to_string();
         // Confirm compositor identity still resolves after discovery before recording.
+        crate::desktop::require_unlocked().await?;
         let after = crate::desktop::resolve_window(window_id).await?;
         if target(&after)? != (pid, title.clone()) {
             return Err(error("stale", "Window changed during observation"));
@@ -248,7 +274,7 @@ pub async fn call(name: &str, args: Value) -> Result<ToolOutput, ToolError> {
         return Ok(ToolOutput::json(
             json!({"state":"APPLIED_VERIFIED","backend":"atspi-pygobject",
             "observation_id":observation_id,"window_id":window_id,"nodes":entries,
-            "ttl_ms":TTL.as_millis(),"bounded":true}),
+            "ttl_ms":TTL.as_millis(),"bounded":true,"truncated":truncated}),
         ));
     }
     if name != "activate_element" && name != "set_element_text" {
@@ -292,6 +318,7 @@ pub async fn call(name: &str, args: Value) -> Result<ToolOutput, ToolError> {
             .ok_or_else(|| error("invalid_argument", "Text value invalid or exceeds bounds"))?;
         request["value"] = json!(value);
     }
+    crate::desktop::require_unlocked().await?;
     let after = crate::desktop::resolve_window(window_id).await?;
     if target(&after)? != (pid, title.clone()) {
         return Err(error("stale", "Window changed before action"));

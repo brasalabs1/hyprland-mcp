@@ -115,3 +115,11 @@ Tests:
 9. Performance p50/p95 local command/IPC/capture separate from user request roundtrip. Test repeated bounded operations, no unattended recording. 
 
 Feature completion requires actual observed behavior or explicit unsupported/unverified. User-facing readiness cannot rely on CI alone. Open-source license chosen and third-party notices reviewed before publication; repo remains private until explicitly approved.
+
+## 9. MCP Resource library
+
+Expose static, read-only documentation guides through MCP resources/list and resources/read, not a new tool or autonomous macro engine. Exact allowlisted hyprland://guide/overview, apps, windows, vision, input, accessibility, tabs, background, recovery and packages; text/markdown embedded at build time. Each recipe shows short ordered tool choices, explicit scope, observation IDs, postconditions, fallback/unsupported and uncertainty handling. No arbitrary filesystem reads, credentials, dynamic external retrieval or automatically executing a recipe. Agents may consult only relevant resource rather than rediscovering every sequence. Test listing, reading exact URIs, unknown URI rejection, and unchanged 29-tool catalog.
+
+## 10. Future compact agent profile (not part of v0.1 implementation)
+
+For local small models with practical ~20k-token context, avoid sending every schema and guide on each turn. Proposed client-side profile/selection by task domain, small frequently used tool set, on-demand resource reads, incremental observations and bounded result summaries; never suppress authorization, effect status or safety metadata. Measure actual tokenizer for chosen Qwen model, image-token costs and KV-cache memory independently. v0.1 remains the full 29-tool catalog and ten resources; no new feature code required for release.
